@@ -1,0 +1,457 @@
+!pip install torch torchvision torchaudio
+# 1: УСТАНОВКА
+from google.colab import drive
+drive.mount('/content/drive')
+
+!pip install albumentations requests -q
+
+import os, shutil, zipfile, random
+import torch, cv2, numpy as np
+from pathlib import Path
+from torch.utils.data import Dataset, DataLoader
+import torch.nn as nn, torch.optim as optim
+import albumentations as A
+
+print("Готово")
+# 2: ЗАГРУЗКА ФАЙЛОВ
+files = {
+    'train.zip': '/content/drive/MyDrive/train.zip',
+    'synthetic_data.zip': '/content/drive/MyDrive/synthetic_data.zip'
+}
+
+for name, path in files.items():
+    if os.path.exists(path):
+        print(f"  {name}...")
+        shutil.copy(path, f'/content/{name}')
+        with zipfile.ZipFile(f'/content/{name}', 'r') as z:
+            z.extractall('/content')
+        print(f"  ")
+    else:
+        print(f" Файл {name} не найден")
+
+print(" Готово")
+# 3: МОДЕЛЬ
+with open('model.py', 'w') as f:
+    f.write('''
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class CRNN(nn.Module):
+    def __init__(self, img_channels, num_classes, hidden_size=256):
+        super().__init__()
+        self.cnn = nn.Sequential(
+            nn.Conv2d(img_channels, 64, 3, 1, 1), nn.ReLU(),
+            nn.MaxPool2d(2, 2),
+            nn.Conv2d(64, 128, 3, 1, 1), nn.ReLU(),
+            nn.MaxPool2d(2, 2),
+            nn.Conv2d(128, 256, 3, 1, 1), nn.BatchNorm2d(256), nn.ReLU(),
+            nn.MaxPool2d((2, 1), (2, 1))
+        )
+        self.rnn = nn.LSTM(256 * 4, hidden_size, 2, bidirectional=True, batch_first=True, dropout=0.5)
+        self.fc = nn.Linear(hidden_size * 2, num_classes)
+        
+    def forward(self, x):
+        x = self.cnn(x)
+        b, c, h, w = x.size()
+        x = x.permute(0, 3, 1, 2).contiguous().view(b, w, c * h)
+        x = self.rnn(x)[0]
+        x = self.fc(x).permute(1, 0, 2)
+        return F.log_softmax(x, dim=2)
+''')
+print(" model.py создан")
+# 4: ПОДГОТОВКА ДАТАСЕТА
+print(" Подготовка датасета...")
+
+def make_labels(folder):
+    """Создаёт labels.txt из PNG+TXT пар"""
+    folder = Path(folder)
+    if not folder.exists():
+        return 0
+    
+    count = 0
+    with open(folder / 'labels.txt', 'w', encoding='utf-8') as f:
+        for txt in folder.glob('*.txt'):
+            img = txt.with_suffix('.png')
+            if img.exists():
+                text = open(txt, 'r', encoding='utf-8').read().strip()
+                f.write(f"{img.name} {text}\n")
+                count += 1
+    return count
+
+synth = make_labels('/content/synthetic_data')
+real = make_labels('/content/train')
+
+print(f" Синтетика: {synth}, Реальные: {real}")
+# 5: DATASET
+ALPHABET = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ 0123456789.,:;!?->()pq%#№=+\"\""
+char2idx = {char: idx + 1 for idx, char in enumerate(ALPHABET)}
+idx2char = {idx: char for char, idx in char2idx.items()}
+NUM_CLASSES = len(ALPHABET) + 1
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+# Аугментации
+handwriting_transform = A.Compose([
+    A.Affine(shear=(-10, 10), rotate=(-2, 2), p=0.5, mode=cv2.BORDER_CONSTANT, cval=255),
+    A.GridDistortion(num_steps=5, distort_limit=0.1, p=0.2, border_mode=cv2.BORDER_CONSTANT, cval=255),
+    A.RandomBrightnessContrast(0.15, 0.15, p=0.3),
+    A.GaussianBlur((3, 3), p=0.2)
+])
+
+def random_thickness(img):
+    if random.random() < 0.2:
+        k = np.ones((2, 2), np.uint8)
+        img = cv2.erode(img, k, 1) if random.random() < 0.5 else cv2.dilate(img, k, 1)
+    return img
+
+class HandwrittenDataset(Dataset):
+    def __init__(self, image_paths, texts, img_height=32, img_width=512, is_training=True):
+        self.image_paths = image_paths
+        self.texts = texts
+        self.img_height = img_height
+        self.img_width = img_width
+        self.is_training = is_training
+    
+    def __len__(self):
+        return len(self.image_paths)
+    
+    def resize_and_pad(self, img):
+        h, w = img.shape
+        aspect_ratio = w / h
+        new_w = int(self.img_height * aspect_ratio)
+        if new_w > self.img_width:
+            return cv2.resize(img, (self.img_width, self.img_height), interpolation=cv2.INTER_AREA)
+        img = cv2.resize(img, (new_w, self.img_height), interpolation=cv2.INTER_AREA)
+        return cv2.copyMakeBorder(img, 0, 0, 0, self.img_width - new_w, cv2.BORDER_CONSTANT, value=255)
+    
+    def __getitem__(self, idx):
+        img = cv2.imread(self.image_paths[idx], cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            img = np.full((self.img_height, self.img_width), 255, dtype=np.uint8)
+        
+        if self.is_training:
+            img = random_thickness(img)
+            img = handwriting_transform(image=img)['image']
+        
+        img = self.resize_and_pad(img).astype(np.float32) / 255.0
+        img = torch.from_numpy(1.0 - img).unsqueeze(0)
+        
+        text = torch.tensor([char2idx[c] for c in self.texts[idx] if c in char2idx], dtype=torch.long)
+        return img, text
+
+def collate_fn(batch):
+    imgs, texts = zip(*batch)
+    return torch.stack(imgs), torch.cat(texts), torch.tensor([len(t) for t in texts], dtype=torch.long)
+
+print(f" Алфавит: {len(ALPHABET)}, Устройство: {device}")
+# 6: ЗАГРУЗКА ДАННЫХ
+print(" Загрузка данных...")
+
+paths, texts = [], []
+
+# Синтетика
+for line in open('/content/synthetic_data/labels.txt', 'r', encoding='utf-8'):
+    parts = line.strip().split(maxsplit=1)
+    if len(parts) == 2:
+        p = Path(f'/content/synthetic_data/{parts[0]}')
+        if p.exists():
+            paths.append(str(p))
+            texts.append(parts[1])
+
+synth_count = len(paths)
+
+# Реальные данные
+real_paths, real_texts = [], []
+for line in open('/content/train/labels.txt', 'r', encoding='utf-8'):
+    parts = line.strip().split(maxsplit=1)
+    if len(parts) == 2:
+        p = Path(f'/content/train/{parts[0]}')
+        if p.exists():
+            real_paths.append(str(p))
+            real_texts.append(parts[1])
+
+# Oversampling
+mult = max(1, round(synth_count / len(real_paths))) if real_paths else 1
+paths.extend(real_paths * mult)
+texts.extend(real_texts * mult)
+
+# Разделение
+idx = list(range(len(paths)))
+random.shuffle(idx)
+split = int(len(idx) * 0.9)
+
+train_dataset = HandwrittenDataset([paths[i] for i in idx[:split]], [texts[i] for i in idx[:split]], is_training=True)
+val_dataset = HandwrittenDataset([paths[i] for i in idx[split:]], [texts[i] for i in idx[split:]], is_training=False)
+
+train_loader = DataLoader(train_dataset, batch_size=16, shuffle=True, collate_fn=collate_fn)
+val_loader = DataLoader(val_dataset, batch_size=16, shuffle=False, collate_fn=collate_fn)
+
+print(f" Train: {len(train_dataset)}, Val: {len(val_dataset)}")
+# 7: ОБУЧЕНИЕ МОДЕЛИ
+
+print("=" * 60)
+print("ОБУЧЕНИЕ МОДЕЛИ")
+print("=" * 60)
+
+from model import CRNN
+
+# Модель
+model = CRNN(img_channels=1, num_classes=NUM_CLASSES).to(device)
+print(f"✓ Параметры модели: {sum(p.numel() for p in model.parameters()):,}")
+
+# Loss и optimizer
+criterion = nn.CTCLoss(blank=0, zero_infinity=True)
+optimizer = optim.Adam(model.parameters(), lr=0.0001)
+
+# Обучение
+num_epochs = 40
+save_interval = 5
+
+print(f"\n Начало обучения: {num_epochs} эпох")
+print(f"   Train: {train_size}, Val: {val_size}")
+print(f"   Batch size: 16")
+
+best_val_loss = float('inf')
+
+for epoch in range(num_epochs):
+    model.train()
+    train_loss = 0.0
+    
+    for images, targets, target_lengths in train_loader:
+        images, targets = images.to(device), targets.to(device)
+        optimizer.zero_grad()
+        
+        log_probs = model(images)
+        input_lengths = torch.full(size=(images.size(0),), fill_value=log_probs.size(0), dtype=torch.long)
+        
+        loss = criterion(log_probs, targets, input_lengths, target_lengths)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5)
+        optimizer.step()
+        
+        train_loss += loss.item()
+    
+    train_loss /= len(train_loader)
+    
+    # Валидация
+    model.eval()
+    val_loss = 0.0
+    
+    with torch.no_grad():
+        for images, targets, target_lengths in val_loader:
+            images, targets = images.to(device), targets.to(device)
+            
+            log_probs = model(images)
+            input_lengths = torch.full(size=(images.size(0),), fill_value=log_probs.size(0), dtype=torch.long)
+            
+            loss = criterion(log_probs, targets, input_lengths, target_lengths)
+            val_loss += loss.item()
+    
+    val_loss /= len(val_loader)
+    
+    print(f'Эпоха [{epoch+1}/{num_epochs}] | Train: {train_loss:.4f} | Val: {val_loss:.4f}')
+    
+    if val_loss < best_val_loss:
+        best_val_loss = val_loss
+        torch.save(model.state_dict(), '/content/crnn_weights_best.pth')
+        print(f" Новая лучшая модель! (Val: {best_val_loss:.4f})")
+    
+    if (epoch + 1) % save_interval == 0:
+        torch.save(model.state_dict(), f'/content/crnn_epoch_{epoch+1}.pth')
+        print(f"    Сохранена эпоха {epoch+1}")
+
+print("\n Обучение завершено!")
+print(f" Лучшая модель: /content/crnn_weights_best.pth")
+
+# 8: СОХРАНЕНИЕ В GOOGLE DRIVE
+
+print("=" * 60)
+print("СОХРАНЕНИЕ В GOOGLE DRIVE")
+print("=" * 60)
+
+# Копируем лучшие веса в Drive
+if os.path.exists('/content/crnn_weights_best.pth'):
+    shutil.copy('/content/crnn_weights_best.pth', '/content/drive/MyDrive/crnn_weights_best.pth')
+    print(" Модель сохранена в Google Drive")
+
+# Сохраняем также в папку с данными
+if os.path.exists('/content/train'):
+    shutil.copy('/content/crnn_weights_best.pth', '/content/train/crnn_weights_best.pth')
+    print("✓ Модель сохранена в /content/train")
+
+print("\n Готово!")
+# 9: РАСПОЗНАВАНИЕ
+from google.colab import files
+import torch
+import cv2
+import numpy as np
+import requests
+from pathlib import Path
+from model import CRNN
+
+# Алфавит
+ALPHABET = "абвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ 0123456789.,:;!?->()pq%#№=+\"\""
+char2idx = {char: idx + 1 for idx, char in enumerate(ALPHABET)}
+idx2char = {idx: char for char, idx in char2idx.items()}
+NUM_CLASSES = len(ALPHABET) + 1
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+print(f"Устройство: {device}")
+
+# Функции
+def preprocess_crop(crop, img_height=32, img_width=512):
+    if len(crop.shape) == 3:
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = crop
+    
+    gray = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+    _, thresh = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY_INV)
+    coords = cv2.findNonZero(thresh)
+    
+    if coords is not None:
+        x, y, w, h = cv2.boundingRect(coords)
+        y_start = max(0, y - 2)
+        y_end = min(gray.shape[0], y + h + 2)
+        x_start = max(0, x - 5)
+        x_end = min(gray.shape[1], x + w + 5)
+        gray = gray[y_start:y_end, x_start:x_end]
+    
+    h, w = gray.shape
+    if h == 0 or w == 0: 
+        return torch.zeros((1, 1, img_height, img_width)).to(device)
+    
+    aspect_ratio = w / h
+    new_w = int(img_height * aspect_ratio)
+    
+    if new_w > img_width:
+        img_resized = cv2.resize(gray, (img_width, img_height), interpolation=cv2.INTER_AREA)
+    else:
+        img_resized = cv2.resize(gray, (new_w, img_height), interpolation=cv2.INTER_AREA)
+        pad_right = img_width - new_w
+        img_resized = cv2.copyMakeBorder(img_resized, 0, 0, 0, pad_right, cv2.BORDER_CONSTANT, value=255)
+    
+    img_final = img_resized.astype(np.float32) / 255.0
+    img_final = 1.0 - img_final
+    
+    return torch.from_numpy(img_final).unsqueeze(0).unsqueeze(0).to(device)
+
+def decode_predictions(log_probs):
+    BLANK_LABEL = 0
+    preds_idx = log_probs.argmax(2).squeeze(1).cpu().numpy()
+    decoded_indices = []
+    prev_idx = -1
+    
+    for idx in preds_idx:
+        if idx != BLANK_LABEL:
+            if idx != prev_idx:
+                decoded_indices.append(idx)
+        prev_idx = idx
+    
+    return "".join([idx2char.get(idx, '') for idx in decoded_indices])
+
+def check_and_correct_text(text):
+    if not text.strip():
+        return text
+    try:
+        response = requests.post(
+            "https://speller.yandex.net/services/spellcheck.json/checkText",
+            data={"text": text, "lang": "ru", "options": 518},
+            timeout=5
+        )
+        if response.status_code != 200:
+            return text
+        corrections = response.json()
+        corrected_text = text
+        for word in reversed(corrections):
+            if word['s']:
+                best_match = word['s'][0]
+                pos = word['pos']
+                length = word['len']
+                corrected_text = corrected_text[:pos] + best_match + corrected_text[pos+length:]
+        return corrected_text
+    except:
+        return text
+
+def segment_lines(image_path):
+    original_img = cv2.imread(image_path)
+    if original_img is None:
+        raise FileNotFoundError(f"Не удалось открыть изображение: {image_path}")
+    
+    gray = cv2.cvtColor(original_img, cv2.COLOR_BGR2GRAY)
+    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    
+    row_sums = np.sum(thresh, axis=1) // 255
+    lines_coor = []
+    in_line = False
+    start_y = 0
+    
+    for y, count in enumerate(row_sums):
+        if count > 20 and not in_line:
+            in_line = True
+            start_y = y
+        elif count <= 20 and in_line:
+            in_line = False
+            end_y = y
+            if end_y - start_y > 10:
+                lines_coor.append((start_y, end_y))
+    
+    if in_line:
+        lines_coor.append((start_y, len(row_sums)))
+    
+    crops = []
+    for y1, y2 in lines_coor:
+        padding = 5
+        y1_pad = max(0, y1 - padding)
+        y2_pad = min(original_img.shape[0], y2 + padding)
+        crop = original_img[y1_pad:y2_pad, :]
+        crops.append(crop)
+    
+    return crops
+
+# Загрузка модели
+print("Загрузка модели...")
+model = CRNN(img_channels=1, num_classes=NUM_CLASSES).to(device)
+
+# Ищем лучшую модель
+model_paths = [
+    '/content/crnn_weights_best.pth',
+    '/content/drive/MyDrive/crnn_weights_best.pth',
+    'crnn_weights_phase3_best.pth'
+]
+
+model_loaded = False
+for model_path in model_paths:
+    if Path(model_path).exists():
+        model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+        print(f"✓ Модель загружена из {model_path}")
+        model_loaded = True
+        break
+
+if not model_loaded:
+    print(" Модель не найдена")
+
+# Загрузка изображения
+print("\nЗагрузите изображение для распознавания:")
+uploaded = files.upload()
+img_path = list(uploaded.keys())[0]
+print(f" Загружено: {img_path}")
+
+# Распознавание
+print("\n=== РАСПОЗНАВАНИЕ ===")
+crops = segment_lines(img_path)
+print(f"Найдено строк: {len(crops)}\n")
+
+model.eval()
+with torch.no_grad():
+    for i, crop in enumerate(crops):
+        img_tensor = preprocess_crop(crop)
+        log_probs = model(img_tensor)
+        raw_text = decode_predictions(log_probs)
+        corrected_text = check_and_correct_text(raw_text)
+        
+        print(f"Строка {i+1}:")
+        print(f"  {corrected_text}")
+
+print("\n Готово")
+
